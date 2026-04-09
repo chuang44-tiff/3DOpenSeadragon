@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WebGL2 3D Capability Spike</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #111;
+      color: #ccc;
+      font-family: 'Courier New', Courier, monospace;
+      font-size: 14px;
+      padding: 24px;
+    }
+    h1 {
+      color: #eee;
+      font-size: 18px;
+      margin-bottom: 4px;
+    }
+    .subtitle {
+      color: #666;
+      font-size: 12px;
+      margin-bottom: 24px;
+    }
+    .test-section {
+      margin-bottom: 20px;
+      border: 1px solid #222;
+      border-radius: 4px;
+      padding: 14px 16px;
+    }
+    .test-name {
+      color: #aaa;
+      font-size: 13px;
+      margin-bottom: 8px;
+    }
+    .test-result {
+      font-size: 15px;
+      font-weight: bold;
+    }
+    .test-result.pass { color: #4caf50; }
+    .test-result.fail { color: #f44336; }
+    .test-detail {
+      color: #666;
+      font-size: 12px;
+      margin-top: 6px;
+      line-height: 1.6;
+    }
+    .info-block {
+      background: #1a1a1a;
+      border: 1px solid #2a2a2a;
+      border-radius: 4px;
+      padding: 12px 16px;
+      margin-bottom: 24px;
+      font-size: 12px;
+      color: #888;
+      line-height: 1.8;
+    }
+    .info-block span { color: #aaa; }
+    canvas { display: none; }
+    #summary {
+      margin-top: 24px;
+      padding: 14px 16px;
+      border-radius: 4px;
+      font-size: 16px;
+      font-weight: bold;
+    }
+    #summary.all-pass { background: #1b2e1b; color: #4caf50; border: 1px solid #2e4e2e; }
+    #summary.some-fail { background: #2e1b1b; color: #f44336; border: 1px solid #4e2e2e; }
+  </style>
+</head>
+<body>
+  <h1>WebGL2 3D Capability Spike</h1>
+  <p class="subtitle">Tests 5 WebGL2 capabilities required for Sprint C-Build. Open in Chrome/Firefox/Safari.</p>
+  <!-- NOTE: webglcontextlost is a runtime resilience concern, not a capability gate.
+       Context loss is triggered by GPU crash/driver recovery — it cannot be simulated
+       reliably in a capability spike. It is tested in M4 (panel integration) where the
+       renderer has a real lifecycle and a context-loss handler can be registered. -->
+  <!-- NOTE C3: The proposal originally listed 6 tests (context creation + 5 capability tests).
+       Context creation is not a discrete test — if WebGL2 context creation fails, all 5
+       capability tests fail implicitly. The gate therefore requires 5 PASS labels. -->
+
+  <div class="info-block" id="info-block">
+    <span>Browser:</span> detecting...<br>
+    <span>WebGL2 Version:</span> detecting...<br>
+    <span>Renderer:</span> detecting...
+  </div>
+
+  <!-- Test 1 -->
+  <div class="test-section" id="section-1">
+    <div class="test-name">Test 1: texImage3D — Upload 4×4×4 uint8 3D texture + readback via framebuffer</div>
+    <div class="test-result" id="result-1" data-test="texImage3D">Running...</div>
+    <div class="test-detail" id="detail-1"></div>
+  </div>
+
+  <!-- Test 2 -->
+  <div class="test-section" id="section-2">
+    <div class="test-name">Test 2: texSubImage3D — Write sub-region, verify written values</div>
+    <div class="test-result" id="result-2" data-test="texSubImage3D">Running...</div>
+    <div class="test-detail" id="detail-2"></div>
+  </div>
+
+  <!-- Test 3 -->
+  <div class="test-section" id="section-3">
+    <div class="test-name">Test 3: sampler3D — Fragment shader with precision highp sampler3D, sample + verify</div>
+    <div class="test-result" id="result-3" data-test="sampler3D">Running...</div>
+    <div class="test-detail" id="detail-3"></div>
+  </div>
+
+  <!-- Test 4 -->
+  <div class="test-section" id="section-4">
+    <div class="test-name">Test 4: MAX_3D_TEXTURE_SIZE — Query limit (must be ≥ 256)</div>
+    <div class="test-result" id="result-4" data-test="MAX_3D_TEXTURE_SIZE">Running...</div>
+    <div class="test-detail" id="detail-4"></div>
+  </div>
+
+  <!-- Test 5 -->
+  <div class="test-section" id="section-5">
+    <div class="test-name">Test 5: Coexistence — Canvas 2D + WebGL2 on separate canvases on same page</div>
+    <div class="test-result" id="result-5" data-test="coexistence">Running...</div>
+    <div class="test-detail" id="detail-5"></div>
+  </div>
+
+  <div id="summary"></div>
+
+  <canvas id="c1" width="4" height="4"></canvas>
+  <canvas id="c2" width="4" height="4"></canvas>
+  <canvas id="c3" width="4" height="4"></canvas>
+  <canvas id="c4" width="4" height="4"></canvas>
+  <canvas id="c5a" width="64" height="64"></canvas>
+  <canvas id="c5b" width="64" height="64"></canvas>
+
+  <script>
+    function pass(id, detail) {
+      const el = document.getElementById('result-' + id);
+      el.textContent = '[PASS]';
+      el.className = 'test-result pass';
+      if (detail) document.getElementById('detail-' + id).textContent = detail;
+    }
+
+    function fail(id, detail) {
+      const el = document.getElementById('result-' + id);
+      el.textContent = '[FAIL]';
+      el.className = 'test-result fail';
+      if (detail) document.getElementById('detail-' + id).textContent = detail;
+    }
+
+    function arraysEqual(a, b) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    }
+
+    function getWebGL2(canvasId) {
+      const canvas = document.getElementById(canvasId);
+      const gl = canvas.getContext('webgl2');
+      if (!gl) throw new Error('WebGL2 context unavailable');
+      return gl;
+    }
+
+    // ── Browser info ─────────────────────────────────────────────────────────
+    try {
+      const gl = getWebGL2('c1');
+      const version = gl.getParameter(gl.VERSION);
+      const renderer = gl.getParameter(gl.RENDERER);
+      document.getElementById('info-block').innerHTML =
+        `<span>Browser:</span> ${navigator.userAgent.split(' ').slice(-2).join(' ')}<br>` +
+        `<span>WebGL2 Version:</span> ${version}<br>` +
+        `<span>Renderer:</span> ${renderer}`;
+    } catch (e) {
+      document.getElementById('info-block').innerHTML =
+        `<span style="color:#f44336">WebGL2 context creation failed: ${e.message}</span><br>` +
+        `<span>Browser:</span> ${navigator.userAgent}`;
+    }
+
+    // ── Test 1: texImage3D ───────────────────────────────────────────────────
+    (function runTest1() {
+      try {
+        const gl = getWebGL2('c1');
+        const W = 4, H = 4, D = 4;
+
+        // Fill a 4×4×4 R8 volume: voxel value = z*16 + y*4 + x
+        const data = new Uint8Array(W * H * D);
+        for (let z = 0; z < D; z++)
+          for (let y = 0; y < H; y++)
+            for (let x = 0; x < W; x++)
+              data[z * H * W + y * W + x] = z * 16 + y * 4 + x;
+
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_3D, tex);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);  // defensive: R8 single-channel rows may not be 4-byte aligned
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, W, H, D, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);  // restore default
+
+        // Readback z=0 slice via framebuffer attached to 2D view of the 3D texture
+        // WebGL2 lets us attach a specific depth layer of a 3D texture to an FBO
+        const fbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex, 0, 0); // z=0
+        const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        if (status !== gl.FRAMEBUFFER_COMPLETE)
+          throw new Error(`Framebuffer incomplete: 0x${status.toString(16)}`);
+
+        const readback = new Uint8Array(W * H * 4); // RGBA
+        gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, readback);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        // Expected: at z=0, value = y*4 + x (red channel)
+        // Note: readPixels returns rows bottom-to-top (GL convention), so row 0 in buffer = y=0
+        let ok = true;
+        const errors = [];
+        for (let y = 0; y < H; y++) {
+          for (let x = 0; x < W; x++) {
+            const expected = y * W + x; // z=0, so z*H*W = 0
+            const got = readback[(y * W + x) * 4]; // red channel
+            if (got !== expected) {
+              ok = false;
+              if (errors.length < 3) errors.push(`pixel(${x},${y}): expected ${expected}, got ${got}`);
+            }
+          }
+        }
+
+        if (ok) {
+          pass(1, `texImage3D: 4×4×4 R8 uploaded. z=0 slice readback correct (${W*H} pixels verified).`);
+        } else {
+          fail(1, `Readback mismatch: ${errors.join('; ')}`);
+        }
+
+        gl.deleteTexture(tex);
+        gl.deleteFramebuffer(fbo);
+      } catch (e) {
+        fail(1, `Exception: ${e.message}`);
+      }
+    })();
+
+    // ── Test 2: texSubImage3D ────────────────────────────────────────────────
+    (function runTest2() {
+      try {
+        const gl = getWebGL2('c2');
+        const W = 4, H = 4, D = 4;
+
+        // Create a 3D texture filled with zeros
+        const zeros = new Uint8Array(W * H * D);
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_3D, tex);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);  // defensive: R8 single-channel rows may not be 4-byte aligned
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, W, H, D, 0, gl.RED, gl.UNSIGNED_BYTE, zeros);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);  // restore default
+
+        // Write sub-region: a 2×2 patch at z=1, starting at (x=1, y=1)
+        // Values: 77, 88, 99, 110
+        const patch = new Uint8Array([77, 88, 99, 110]);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);  // R8 rows are 2 bytes — must use 1-byte alignment
+        gl.texSubImage3D(gl.TEXTURE_3D, 0,
+          /*xoff*/1, /*yoff*/1, /*zoff*/1,
+          /*w*/2, /*h*/2, /*d*/1,
+          gl.RED, gl.UNSIGNED_BYTE, patch);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);  // restore default
+
+        // Readback z=1 slice via framebuffer
+        const fbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex, 0, 1); // z=1
+        const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        if (status !== gl.FRAMEBUFFER_COMPLETE)
+          throw new Error(`Framebuffer incomplete: 0x${status.toString(16)}`);
+
+        const readback = new Uint8Array(W * H * 4);
+        gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, readback);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        // Expected sub-region at (1,1), (2,1), (1,2), (2,2) in z=1:
+        // In GL readPixels: row 0 in buffer = y=0 (bottom row in GL = y=0 in our data)
+        // patch[0]=77 → (xoff=1, yoff=1), patch[1]=88 → (xoff=2, yoff=1)
+        // patch[2]=99 → (xoff=1, yoff=2), patch[3]=110 → (xoff=2, yoff=2)
+        const expected = { '1,1': 77, '2,1': 88, '1,2': 99, '2,2': 110 };
+        let ok = true;
+        const errors = [];
+        for (const [key, val] of Object.entries(expected)) {
+          const [x, y] = key.split(',').map(Number);
+          const got = readback[(y * W + x) * 4];
+          if (got !== val) {
+            ok = false;
+            errors.push(`pixel(${x},${y}): expected ${val}, got ${got}`);
+          }
+        }
+        // Also verify untouched pixels are still 0
+        const pixel00 = readback[0 * 4]; // (0,0)
+        if (pixel00 !== 0) {
+          ok = false;
+          errors.push(`pixel(0,0): expected 0 (untouched), got ${pixel00}`);
+        }
+
+        if (ok) {
+          pass(2, `texSubImage3D: 2×2 patch written at z=1 offset (1,1). All 4 values + untouched pixel verified.`);
+        } else {
+          fail(2, `Sub-region mismatch: ${errors.join('; ')}`);
+        }
+
+        gl.deleteTexture(tex);
+        gl.deleteFramebuffer(fbo);
+      } catch (e) {
+        fail(2, `Exception: ${e.message}`);
+      }
+    })();
+
+    // ── Test 3: sampler3D shader ─────────────────────────────────────────────
+    (function runTest3() {
+      try {
+        const gl = getWebGL2('c3');
+
+        // Upload a 2×2×2 R8 texture: voxel at (x,y,z) = (z*4 + y*2 + x) * 32
+        const data2 = new Uint8Array([0, 32, 64, 96, 128, 160, 192, 224]);
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_3D, tex);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);  // R8 rows are 2 bytes — must use 1-byte alignment
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, 2, 2, 2, 0, gl.RED, gl.UNSIGNED_BYTE, data2);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);  // restore default
+
+        const vsrc = `#version 300 es
+          in vec2 a_pos;
+          out vec2 v_uv;
+          void main() {
+            v_uv = a_pos * 0.5 + 0.5;
+            gl_Position = vec4(a_pos, 0.0, 1.0);
+          }`;
+
+        // The required shader includes "precision highp sampler3D; uniform sampler3D u_vol;"
+        // We sample at texture coordinate (0.25, 0.25, 0.25) which maps to voxel (0,0,0) = value 0
+        // and (0.75, 0.25, 0.25) which maps to voxel (1,0,0) = value 32 => normalized ~0.126
+        const fsrc = `#version 300 es
+          precision highp float;
+          precision highp sampler3D;
+          uniform sampler3D u_vol;
+          uniform vec3 u_coord;
+          in vec2 v_uv;
+          out vec4 fragColor;
+          void main() {
+            float val = texture(u_vol, u_coord).r;
+            fragColor = vec4(val, 0.0, 0.0, 1.0);
+          }`;
+
+        function compileShader(gl, type, src) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+            throw new Error('Shader compile error: ' + gl.getShaderInfoLog(s));
+          return s;
+        }
+
+        const vs = compileShader(gl, gl.VERTEX_SHADER, vsrc);
+        const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsrc);
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+          throw new Error('Program link error: ' + gl.getProgramInfoLog(prog));
+
+        gl.useProgram(prog);
+
+        // Full-screen quad
+        const vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+        const aPos = gl.getAttribLocation(prog, 'a_pos');
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_3D, tex);
+        gl.uniform1i(gl.getUniformLocation(prog, 'u_vol'), 0);
+
+        // Sample at (0.25, 0.25, 0.25) → voxel (0,0,0) = 0/255 = 0.0 → fragColor.r = 0 → pixel = 0
+        gl.uniform3f(gl.getUniformLocation(prog, 'u_coord'), 0.25, 0.25, 0.25);
+
+        const fbo = gl.createFramebuffer();
+        const rbo = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, rbo);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 4, 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rbo);
+        const fbStatus = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        if (fbStatus !== gl.FRAMEBUFFER_COMPLETE)
+          throw new Error(`Framebuffer incomplete: 0x${fbStatus.toString(16)}`);
+
+        gl.viewport(0, 0, 4, 4);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        const rb0 = new Uint8Array(4 * 4 * 4);
+        gl.readPixels(0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, rb0);
+        const sample0 = rb0[0]; // red channel, voxel(0,0,0) = 0
+
+        // Sample at (0.75, 0.25, 0.25) → voxel (1,0,0) = 32/255 ≈ 0.126 → pixel R ≈ 32
+        gl.uniform3f(gl.getUniformLocation(prog, 'u_coord'), 0.75, 0.25, 0.25);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        const rb1 = new Uint8Array(4 * 4 * 4);
+        gl.readPixels(0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, rb1);
+        const sample1 = rb1[0]; // red channel, voxel(1,0,0) = 32
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        // NEAREST sampling: expect exact values for voxel centers
+        const ok0 = sample0 === 0;
+        const ok1 = sample1 === 32;
+
+        if (ok0 && ok1) {
+          pass(3, `sampler3D shader compiled and linked. NEAREST sample at voxel(0,0,0)=${sample0} (expected 0), voxel(1,0,0)=${sample1} (expected 32). Both correct.`);
+        } else {
+          fail(3, `Shader compiled but sampling wrong. voxel(0,0,0)=${sample0} (want 0), voxel(1,0,0)=${sample1} (want 32).`);
+        }
+
+        gl.deleteTexture(tex);
+        gl.deleteFramebuffer(fbo);
+        gl.deleteRenderbuffer(rbo);
+        gl.deleteProgram(prog);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        gl.deleteBuffer(vbo);
+      } catch (e) {
+        fail(3, `Exception: ${e.message}`);
+      }
+    })();
+
+    // ── Test 4: MAX_3D_TEXTURE_SIZE ──────────────────────────────────────────
+    (function runTest4() {
+      try {
+        const gl = getWebGL2('c4');
+        const maxSize = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE);
+        if (typeof maxSize !== 'number' || maxSize < 256) {
+          fail(4, `MAX_3D_TEXTURE_SIZE = ${maxSize} — must be ≥ 256.`);
+        } else {
+          pass(4, `MAX_3D_TEXTURE_SIZE = ${maxSize} (≥ 256 ✓). Sufficient for volume rendering.`);
+        }
+      } catch (e) {
+        fail(4, `Exception: ${e.message}`);
+      }
+    })();
+
+    // ── Test 5: Canvas 2D + WebGL2 coexistence ───────────────────────────────
+    (function runTest5() {
+      try {
+        // Canvas A: WebGL2
+        const glCanvas = document.getElementById('c5a');
+        glCanvas.style.display = 'inline-block';
+        glCanvas.style.width = '0';
+        glCanvas.style.height = '0';
+        const gl = glCanvas.getContext('webgl2');
+        if (!gl) throw new Error('WebGL2 context on c5a unavailable');
+
+        // Draw a colored triangle on the WebGL2 canvas
+        const vsrc = `#version 300 es
+          in vec2 a_pos; in vec4 a_col; out vec4 v_col;
+          void main() { v_col = a_col; gl_Position = vec4(a_pos, 0, 1); }`;
+        const fsrc = `#version 300 es
+          precision mediump float; in vec4 v_col; out vec4 fragColor;
+          void main() { fragColor = v_col; }`;
+
+        function mkShader(gl, type, src) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+            throw new Error(gl.getShaderInfoLog(s));
+          return s;
+        }
+        const prog = gl.createProgram();
+        gl.attachShader(prog, mkShader(gl, gl.VERTEX_SHADER, vsrc));
+        gl.attachShader(prog, mkShader(gl, gl.FRAGMENT_SHADER, fsrc));
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+          throw new Error(gl.getProgramInfoLog(prog));
+        gl.useProgram(prog);
+
+        const verts = new Float32Array([
+          // x, y, r, g, b, a
+           0.0,  0.8, 1,0,0,1,
+          -0.8, -0.8, 0,1,0,1,
+           0.8, -0.8, 0,0,1,1,
+        ]);
+        const vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+        const stride = 6 * 4;
+        const aPos = gl.getAttribLocation(prog, 'a_pos');
+        const aCol = gl.getAttribLocation(prog, 'a_col');
+        gl.enableVertexAttribArray(aPos);
+        gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, stride, 0);
+        gl.enableVertexAttribArray(aCol);
+        gl.vertexAttribPointer(aCol, 4, gl.FLOAT, false, stride, 8);
+
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // Verify a pixel near the center is non-black (triangle is there)
+        const pixels = new Uint8Array(4);
+        gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        const webglNonBlack = pixels[0] > 0 || pixels[1] > 0 || pixels[2] > 0;
+
+        // Canvas B: 2D context on a separate canvas
+        const ctx2d = document.getElementById('c5b').getContext('2d');
+        if (!ctx2d) throw new Error('Canvas 2D context on c5b unavailable');
+        ctx2d.fillStyle = 'rgb(255, 128, 0)';
+        ctx2d.fillRect(10, 10, 44, 44);
+        const px = ctx2d.getImageData(32, 32, 1, 1).data;
+        const canvas2dWorked = px[0] === 255 && px[1] === 128 && px[2] === 0;
+
+        if (webglNonBlack && canvas2dWorked) {
+          pass(5, `WebGL2 canvas: triangle rendered (center pixel R=${pixels[0]} G=${pixels[1]} B=${pixels[2]}). ` +
+               `Canvas 2D: orange rect correct (R=${px[0]} G=${px[1]} B=${px[2]}). Both contexts coexist.`);
+        } else {
+          const parts = [];
+          if (!webglNonBlack) parts.push(`WebGL2 center pixel is black (${pixels[0]},${pixels[1]},${pixels[2]})`);
+          if (!canvas2dWorked) parts.push(`Canvas 2D pixel wrong (${px[0]},${px[1]},${px[2]}) expected (255,128,0)`);
+          fail(5, parts.join('; '));
+        }
+      } catch (e) {
+        fail(5, `Exception: ${e.message}`);
+      }
+    })();
+
+    // ── Summary ──────────────────────────────────────────────────────────────
+    (function showSummary() {
+      const results = document.querySelectorAll('.test-result');
+      let allPass = true;
+      results.forEach(el => { if (!el.textContent.includes('PASS')) allPass = false; });
+      const summary = document.getElementById('summary');
+      if (allPass) {
+        summary.textContent = '✓ ALL 5 TESTS PASS — WebGL2 3D rendering is viable. Proceed to M1.';
+        summary.className = 'all-pass';
+      } else {
+        summary.textContent = '✗ ONE OR MORE TESTS FAILED — See details above.';
+        summary.className = 'some-fail';
+      }
+    })();
+  </script>
+</body>
+</html>

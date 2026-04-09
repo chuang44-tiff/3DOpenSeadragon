@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Orientation Cube Spike</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #111;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: monospace;
+    color: #ccc;
+    gap: 20px;
+    padding: 20px;
+  }
+  h1 { font-size: 14px; color: #888; letter-spacing: 1px; }
+  #cube-canvas {
+    border-radius: 6px;
+    background: rgba(0,0,0,0.6);
+    display: block;
+  }
+  #controls {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    width: 240px;
+  }
+  #axis-buttons {
+    display: flex;
+    gap: 6px;
+  }
+  .axis-btn {
+    background: #222;
+    border: 1px solid #444;
+    color: #aaa;
+    padding: 4px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    font: 12px monospace;
+    transition: background 0.15s, color 0.15s;
+  }
+  .axis-btn.active {
+    background: #3a1a1a;
+    border-color: #a33;
+    color: #f55;
+  }
+  #slice-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+  #slice-row label { font-size: 11px; color: #888; min-width: 18px; }
+  #z-slider { flex: 1; accent-color: #c44; }
+  #readout {
+    font-size: 11px;
+    color: #999;
+    min-height: 16px;
+  }
+  #phys-inputs {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  #phys-inputs label { font-size: 10px; color: #666; }
+  .phys-input {
+    width: 60px;
+    background: #1a1a1a;
+    border: 1px solid #333;
+    color: #aaa;
+    padding: 2px 4px;
+    border-radius: 3px;
+    font: 11px monospace;
+    text-align: center;
+  }
+  .phys-label { font-size: 10px; color: #666; margin-right: 2px; }
+</style>
+</head>
+<body>
+<h1>ORIENTATION CUBE SPIKE</h1>
+
+<canvas id="cube-canvas" width="100" height="100"></canvas>
+
+<div id="controls">
+  <div id="axis-buttons">
+    <button class="axis-btn active" data-axis="xy">XY</button>
+    <button class="axis-btn" data-axis="xz">XZ</button>
+    <button class="axis-btn" data-axis="yz">YZ</button>
+  </div>
+  <div id="slice-row">
+    <label>Z</label>
+    <input type="range" id="z-slider" min="0" max="499" value="47">
+  </div>
+  <div id="readout">XY view, Z: 47/500</div>
+  <div id="phys-inputs">
+    <span class="phys-label">physX</span>
+    <input class="phys-input" id="pX" type="number" value="2505" step="1">
+    <span class="phys-label">physY</span>
+    <input class="phys-input" id="pY" type="number" value="2505" step="1">
+    <span class="phys-label">physZ</span>
+    <input class="phys-input" id="pZ" type="number" value="2500" step="1">
+  </div>
+</div>
+
+<script>
+// ── State ────────────────────────────────────────────────────────────────────
+let currentAxis = 'xy';
+let currentSlice = 47;
+const maxSlices = { xy: 500, xz: 500, yz: 500 };
+
+// ── Isometric Projection ─────────────────────────────────────────────────────
+// Standard isometric: x right, y into screen, z up.
+// cos30 ≈ 0.866, sin30 = 0.5
+// screenX = cx + (x - y) * cos30 * s
+// screenY = cy - z * s + (x + y) * sin30 * s * 0.5
+// We use an elevation so vertical scale feels natural.
+function project(x, y, z, cx, cy, dims) {
+  const { w, h, d, s } = dims;
+  const cos30 = Math.cos(Math.PI / 6);
+  const sin30 = Math.sin(Math.PI / 6);
+  const sx = cx + (x / w - y / h) * cos30 * w * s;
+  const sy = cy - (z / d) * d * s + (x / w + y / h) * sin30 * w * s * 0.5;
+  return [sx, sy];
+}
+
+// ── Compute Box Proportions ──────────────────────────────────────────────────
+// True physical proportions, no clamping.
+// Normalize so the largest dimension fills maxPx, others scale proportionally.
+function computeDims(physX, physY, physZ, maxPx) {
+  const maxDim = Math.max(physX, physY, physZ, 1e-9);
+  // w=X, h=Y, d=Z; s is the isometric scale factor
+  // We target the projection to fit within maxPx.
+  // Longest physical axis maps to maxPx in isometric extent.
+  const nw = physX / maxDim;  // normalized X
+  const nh = physY / maxDim;  // normalized Y
+  const nd = physZ / maxDim;  // normalized Z
+
+  // Isometric bounding box in screen pixels:
+  // screenW ≈ (nw + nh) * cos30 * pxPerUnit
+  // screenH ≈ nd * pxPerUnit + (nw + nh) * sin30 * pxPerUnit * 0.5
+  // We want max(screenW, screenH) ≈ maxPx * 0.8 (leave margin).
+  const cos30 = Math.cos(Math.PI / 6);
+  const sin30 = Math.sin(Math.PI / 6);
+  const pxPerUnit = 1; // reference unit
+  const bboxW = (nw + nh) * cos30 * pxPerUnit;
+  const bboxH = nd * pxPerUnit + (nw + nh) * sin30 * pxPerUnit * 0.5;
+  const bboxMax = Math.max(bboxW, bboxH, 1e-9);
+  const s = (maxPx * 0.78) / bboxMax;
+
+  return { w: nw, h: nh, d: nd, s };
+}
+
+// ── Draw ─────────────────────────────────────────────────────────────────────
+function drawCube(canvas, physX, physY, physZ, axis, fraction) {
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  // Isometric dims
+  const dims = computeDims(physX, physY, physZ, Math.min(W, H));
+  // Center the cube in the canvas — compute centroid projection to center it
+  const cx0 = 0, cy0 = 0;
+  const corners = [
+    project(0,0,0,cx0,cy0,dims),
+    project(1,0,0,cx0,cy0,dims),
+    project(0,1,0,cx0,cy0,dims),
+    project(1,1,0,cx0,cy0,dims),
+    project(0,0,1,cx0,cy0,dims),
+    project(1,0,1,cx0,cy0,dims),
+    project(0,1,1,cx0,cy0,dims),
+    project(1,1,1,cx0,cy0,dims),
+  ];
+  const minSX = Math.min(...corners.map(c => c[0]));
+  const maxSX = Math.max(...corners.map(c => c[0]));
+  const minSY = Math.min(...corners.map(c => c[1]));
+  const maxSY = Math.max(...corners.map(c => c[1]));
+  const offX = (W - (maxSX - minSX)) / 2 - minSX;
+  const offY = (H - (maxSY - minSY)) / 2 - minSY;
+
+  const P = (x, y, z) => {
+    const [sx, sy] = project(x, y, z, cx0, cy0, dims);
+    return [sx + offX, sy + offY];
+  };
+
+  // 8 cube corners: indexed [x][y][z]
+  const v = (x, y, z) => P(x, y, z);
+
+  // ── Cube faces (barely tinted for depth) ─────────────────────────────────
+  const faces = [
+    // bottom z=0: v(0,0,0) v(1,0,0) v(1,1,0) v(0,1,0)
+    { pts: [v(0,0,0),v(1,0,0),v(1,1,0),v(0,1,0)], alpha: 0.06 },
+    // top z=1
+    { pts: [v(0,0,1),v(1,0,1),v(1,1,1),v(0,1,1)], alpha: 0.10 },
+    // front y=0
+    { pts: [v(0,0,0),v(1,0,0),v(1,0,1),v(0,0,1)], alpha: 0.08 },
+    // back y=1
+    { pts: [v(0,1,0),v(1,1,0),v(1,1,1),v(0,1,1)], alpha: 0.04 },
+    // left x=0
+    { pts: [v(0,0,0),v(0,1,0),v(0,1,1),v(0,0,1)], alpha: 0.04 },
+    // right x=1
+    { pts: [v(1,0,0),v(1,1,0),v(1,1,1),v(1,0,1)], alpha: 0.08 },
+  ];
+  for (const f of faces) {
+    ctx.beginPath();
+    ctx.moveTo(...f.pts[0]);
+    for (let i = 1; i < f.pts.length; i++) ctx.lineTo(...f.pts[i]);
+    ctx.closePath();
+    ctx.fillStyle = `rgba(150,150,160,${f.alpha})`;
+    ctx.fill();
+  }
+
+  // ── Red slice plane ───────────────────────────────────────────────────────
+  let planePts;
+  if (axis === 'xy') {
+    // Horizontal plane at z=fraction
+    const z = fraction;
+    planePts = [v(0,0,z), v(1,0,z), v(1,1,z), v(0,1,z)];
+  } else if (axis === 'xz') {
+    // Vertical plane at y=fraction (front-back)
+    const y = fraction;
+    planePts = [v(0,y,0), v(1,y,0), v(1,y,1), v(0,y,1)];
+  } else {
+    // YZ plane: vertical at x=fraction (left-right)
+    const x = fraction;
+    planePts = [v(x,0,0), v(x,1,0), v(x,1,1), v(x,0,1)];
+  }
+  ctx.beginPath();
+  ctx.moveTo(...planePts[0]);
+  for (let i = 1; i < planePts.length; i++) ctx.lineTo(...planePts[i]);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255,50,50,0.35)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,80,80,0.85)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  // ── Wireframe edges ───────────────────────────────────────────────────────
+  // 12 edges — back edges dimmer than front
+  const edges = [
+    // bottom face
+    { a: v(0,0,0), b: v(1,0,0), front: false },
+    { a: v(1,0,0), b: v(1,1,0), front: false },
+    { a: v(1,1,0), b: v(0,1,0), front: false },
+    { a: v(0,1,0), b: v(0,0,0), front: false },
+    // top face
+    { a: v(0,0,1), b: v(1,0,1), front: true },
+    { a: v(1,0,1), b: v(1,1,1), front: true },
+    { a: v(1,1,1), b: v(0,1,1), front: true },
+    { a: v(0,1,1), b: v(0,0,1), front: true },
+    // verticals
+    { a: v(0,0,0), b: v(0,0,1), front: true },
+    { a: v(1,0,0), b: v(1,0,1), front: true },
+    { a: v(1,1,0), b: v(1,1,1), front: false },
+    { a: v(0,1,0), b: v(0,1,1), front: false },
+  ];
+  for (const e of edges) {
+    ctx.beginPath();
+    ctx.moveTo(...e.a);
+    ctx.lineTo(...e.b);
+    ctx.strokeStyle = e.front ? 'rgba(200,200,200,0.55)' : 'rgba(140,140,140,0.3)';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+  }
+
+  // ── Axis labels ───────────────────────────────────────────────────────────
+  ctx.font = '9px monospace';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const xEnd = v(1.18, 0, 0);
+  const yEnd = v(0, 1.15, 0);
+  const zEnd = v(0, 0, 1.18);
+  ctx.fillText('X', ...xEnd);
+  ctx.fillText('Y', ...yEnd);
+  ctx.fillText('Z', ...zEnd);
+}
+
+// ── UI Logic ─────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('cube-canvas');
+const slider = document.getElementById('z-slider');
+const readout = document.getElementById('readout');
+const axisBtns = document.querySelectorAll('.axis-btn');
+const pXInput = document.getElementById('pX');
+const pYInput = document.getElementById('pY');
+const pZInput = document.getElementById('pZ');
+
+function getPhys() {
+  return {
+    physX: Math.max(parseFloat(pXInput.value) || 1, 0.001),
+    physY: Math.max(parseFloat(pYInput.value) || 1, 0.001),
+    physZ: Math.max(parseFloat(pZInput.value) || 1, 0.001),
+  };
+}
+
+function axisLabel() {
+  return currentAxis.toUpperCase();
+}
+
+function sliceAxisLabel() {
+  // The slider moves along the perpendicular axis
+  if (currentAxis === 'xy') return 'Z';
+  if (currentAxis === 'xz') return 'Y';
+  return 'X';
+}
+
+function maxForAxis() {
+  const { physX, physY, physZ } = getPhys();
+  if (currentAxis === 'xy') return physZ;
+  if (currentAxis === 'xz') return physY;
+  return physX;
+}
+
+function updateReadout() {
+  const max = Math.round(maxForAxis());
+  const val = parseInt(slider.value, 10);
+  const displayMax = parseInt(slider.max, 10) + 1;
+  readout.textContent = `${axisLabel()} view, ${sliceAxisLabel()}: ${val}/${displayMax}`;
+}
+
+function redraw() {
+  const { physX, physY, physZ } = getPhys();
+  const sliceVal = parseInt(slider.value, 10);
+  const sliceMax = parseInt(slider.max, 10);
+  const fraction = sliceMax > 0 ? sliceVal / sliceMax : 0;
+  drawCube(canvas, physX, physY, physZ, currentAxis, fraction);
+  updateReadout();
+}
+
+function switchAxis(axis) {
+  currentAxis = axis;
+  axisBtns.forEach(b => b.classList.toggle('active', b.dataset.axis === axis));
+  // Reset slider to midpoint
+  slider.value = Math.floor(parseInt(slider.max, 10) / 2);
+  redraw();
+}
+
+axisBtns.forEach(btn => btn.addEventListener('click', () => switchAxis(btn.dataset.axis)));
+slider.addEventListener('input', redraw);
+[pXInput, pYInput, pZInput].forEach(inp => inp.addEventListener('input', redraw));
+
+// Initial draw
+redraw();
+</script>
+</body>
+</html>

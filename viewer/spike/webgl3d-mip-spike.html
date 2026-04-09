@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>M2 MIP Spike</title>
+  <style>
+    body { margin: 0; background: #111; color: #fff; font-family: monospace; }
+    #canvas { display: block; }
+    #status { padding: 8px; font-size: 13px; line-height: 1.8; }
+    #controls { padding: 8px; }
+    #controls label { margin-right: 12px; }
+    #render-status { color: #0f0; }
+  </style>
+  <script type="importmap">
+    { "imports": { "gl-matrix": "../node_modules/gl-matrix/esm/index.js" } }
+  </script>
+</head>
+<body>
+  <canvas id="canvas" width="320" height="320"></canvas>
+  <div id="status">
+    <div>Shader compiled: <span id="shader-status">...</span></div>
+    <div>Texture uploaded: <span id="texture-status">...</span></div>
+    <div>MIP render: <span id="render-status">...</span></div>
+    <div>GL error check: <span id="gl-error-status">...</span></div>
+    <div>Gradient MIP top: <span id="gradient-status">...</span></div>
+  </div>
+  <div id="controls">
+    <label>Dataset:
+      <select id="dataset-select">
+        <option value="gradient">gradient_cube (32^3)</option>
+        <option value="sphere">sphere (32^3 synthetic)</option>
+        <option value="mip_demo">mip_demo (128^3, 4 spheres)</option>
+      </select>
+    </label>
+    <label>Gain: <input id="gain" type="range" min="0.1" max="5" step="0.1" value="1.0"></label>
+    <label>Black: <input id="black" type="range" min="0" max="254" value="0"></label>
+    <label>White: <input id="white" type="range" min="1" max="255" value="255"></label>
+    <label>Dither: <input id="dither" type="range" min="0" max="1" step="0.1" value="0.5"></label>
+    <button id="reset-btn">Reset</button>
+    <button id="front-btn">Front</button>
+    <button id="side-btn">Side</button>
+  </div>
+
+  <script type="module">
+    import { mat4 } from '../node_modules/gl-matrix/esm/index.js';
+    import { createTrackball } from '../src/3d/trackball.js';
+
+    // ── Constants ──
+    const RAY_STEPS = 128;  // spike uses 128 (faster on SwiftShader)
+    const W = 320, H = 320;
+
+    // ── Parse URL params ──
+    const params = new URLSearchParams(location.search);
+    const urlDataset = params.get('dataset');
+    const urlDither = params.get('dither');
+    const urlVoxelSize = params.get('voxelSize');
+    const urlUrl = params.get('url');
+
+    // ── Status helpers ──
+    function setStatus(id, text, pass) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      if (pass !== undefined) el.style.color = pass ? '#0f0' : '#f44';
+    }
+
+    // ── Synthetic datasets ──
+    function generateSphere(size) {
+      const vol = new Uint8Array(size * size * size);
+      const c = size / 2;
+      const r = size * 0.35;
+      for (let z = 0; z < size; z++)
+        for (let y = 0; y < size; y++)
+          for (let x = 0; x < size; x++) {
+            const d = Math.sqrt((z - c) ** 2 + (y - c) ** 2 + (x - c) ** 2);
+            if (d <= r) vol[z * size * size + y * size + x] = Math.round(255 * (1.0 - d / r));
+          }
+      return vol;
+    }
+
+    function generateGradient(size) {
+      const vol = new Uint8Array(size * size * size);
+      for (let z = 0; z < size; z++)
+        for (let y = 0; y < size; y++)
+          for (let x = 0; x < size; x++)
+            vol[z * size * size + y * size + x] = z;
+      return vol;
+    }
+
+    function generateMipDemo(size) {
+      const vol = new Uint8Array(size * size * size).fill(5);
+      const spheres = [
+        [16, 64, 64, 18, 200],
+        [48, 40, 40, 15, 160],
+        [80, 88, 88, 15, 120],
+        [112, 64, 64, 18, 80],
+      ];
+      for (let z = 0; z < size; z++)
+        for (let y = 0; y < size; y++)
+          for (let x = 0; x < size; x++) {
+            for (const [cz, cy, cx, r, val] of spheres) {
+              const d2 = (z - cz) ** 2 + (y - cy) ** 2 + (x - cx) ** 2;
+              if (d2 <= r * r) {
+                vol[z * size * size + y * size + x] = Math.max(vol[z * size * size + y * size + x], val);
+              }
+            }
+          }
+      return vol;
+    }
+
+    // ── Shader sources (inlined for spike, matching volume-renderer.js) ──
+    const VERT_SRC = `#version 300 es
+precision highp float;
+in vec2 a_position;
+void main() {
+  gl_Position = vec4(a_position, 0.0, 1.0);
+}`;
+
+    const FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp sampler3D;
+
+uniform sampler3D u_volume;
+uniform int       u_nChannels;
+uniform vec2      u_resolution;
+uniform mat4      u_invMVP;
+uniform vec3      u_cameraPos;
+uniform float     u_gain;
+uniform float     u_black;
+uniform float     u_white;
+uniform int       u_steps;
+uniform float     u_quality;
+uniform vec3      u_voxelSize;
+uniform float     u_dithering;
+
+out vec4 fragColor;
+
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float applyLevels(float raw) {
+  if (u_white <= u_black) return 0.0;
+  float value = raw * 255.0;
+  float windowed = (value - u_black) / (u_white - u_black) * 255.0;
+  windowed = clamp(windowed, 0.0, 255.0);
+  float display = windowed * u_gain;
+  display = clamp(display, 0.0, 255.0);
+  return display / 255.0;
+}
+
+vec2 rayBoxIntersect(vec3 origin, vec3 dir) {
+  vec3 invDir = vec3(1.0) / dir;
+  vec3 tMin3 = (vec3(0.0) - origin) * invDir;
+  vec3 tMax3 = (vec3(1.0) - origin) * invDir;
+  vec3 tNear = min(tMin3, tMax3);
+  vec3 tFar  = max(tMin3, tMax3);
+  float tMin = max(max(tNear.x, tNear.y), tNear.z);
+  float tMax = min(min(tFar.x,  tFar.y),  tFar.z);
+  return vec2(tMin, tMax);
+}
+
+void main() {
+  vec3 safeVoxelSize = max(u_voxelSize, vec3(1e-6));
+
+  vec2 uv = (gl_FragCoord.xy / u_resolution) * 2.0 - 1.0;
+  vec4 near = u_invMVP * vec4(uv, -1.0, 1.0);
+  vec4 far  = u_invMVP * vec4(uv,  1.0, 1.0);
+  near /= near.w;
+  far  /= far.w;
+  // Bug 3 fix: shift from object space [-0.5, 0.5] to texture space [0, 1]
+  near.xyz += 0.5;
+  far.xyz  += 0.5;
+  // Bug 2 fix: use per-pixel near plane point as ray origin (orthographic)
+  vec3 rayOrigin = near.xyz;
+  vec3 rayDir    = normalize(far.xyz - near.xyz);
+
+  vec2 tRange = rayBoxIntersect(rayOrigin, rayDir);
+  if (tRange.x > tRange.y) {
+    fragColor = vec4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  float tMin = max(tRange.x, 0.0);
+  float tMax = tRange.y;
+  int nSteps = max(int(float(u_steps) * u_quality), 8);
+  float stepSize = (tMax - tMin) / float(nSteps);
+
+  float jitter = u_dithering > 0.0
+    ? hash(gl_FragCoord.xy) * stepSize * u_dithering
+    : 0.0;
+  float tStart = tMin + jitter;
+  vec3 step = rayDir * stepSize;
+
+  float maxVal = 0.0;
+  vec3 pos = rayOrigin + tStart * rayDir;
+  for (int i = 0; i < 512; i++) {
+    if (i >= nSteps) break;
+    if (any(lessThan(pos, vec3(0.0))) || any(greaterThan(pos, vec3(1.0)))) {
+      pos += step;
+      continue;
+    }
+    float s;
+    if (u_nChannels == 1) {
+      s = texture(u_volume, pos).r;
+    } else {
+      vec4 rgba = texture(u_volume, pos);
+      s = 0.299 * rgba.r + 0.587 * rgba.g + 0.114 * rgba.b;
+    }
+    maxVal = max(maxVal, s);
+    pos += step;
+  }
+
+  float outVal = applyLevels(maxVal);
+  fragColor = vec4(outVal, outVal, outVal, 1.0);
+}`;
+
+    // ── WebGL2 setup ──
+    const canvas = document.getElementById('canvas');
+    const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
+    if (!gl) {
+      setStatus('shader-status', '[FAIL] No WebGL2', false);
+      throw new Error('WebGL2 unavailable');
+    }
+
+    function compileShader(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(s));
+      }
+      return s;
+    }
+
+    let program;
+    try {
+      const vs = compileShader(gl.VERTEX_SHADER, VERT_SRC);
+      const fs = compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+      program = gl.createProgram();
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program));
+      }
+      setStatus('shader-status', '[PASS]', true);
+    } catch (e) {
+      setStatus('shader-status', `[FAIL] ${e.message}`, false);
+      throw e;
+    }
+
+    // ── VAO ──
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1,
+       1, -1,
+      -1,  1,
+       1,  1,
+    ]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(program, 'a_position');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    // ── State ──
+    let volumeTexture = null;
+    let currentDims = { Z: 32, Y: 32, X: 32 };
+    let currentVoxelSize = [1.0, 1.0, 1.0];
+    let currentNChannels = 1;
+    const trackball = createTrackball(W, H);
+    window.mipReady = false;
+    window._renderCount = 0;
+    window.lastModelMatrix = null;
+
+    // ── Upload a volume ──
+    function uploadVolume(data, dims, voxelSize, nChannels) {
+      const { Z, Y, X } = dims;
+      currentDims = dims;
+      currentVoxelSize = voxelSize || [1.0, 1.0, 1.0];
+      currentNChannels = nChannels || 1;
+
+      if (volumeTexture) gl.deleteTexture(volumeTexture);
+      volumeTexture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_3D, volumeTexture);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, X, Y, Z, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+
+      setStatus('texture-status', `[PASS] ${Z}x${Y}x${X}`, true);
+    }
+
+    // ── Render frame ──
+    function renderFrame() {
+      if (!volumeTexture) return;
+
+      const { Z, Y, X } = currentDims;
+      const [vx, vy, vz] = currentVoxelSize;
+
+      // Model matrix: physical-space scaling
+      const physX = X * vx, physY = Y * vy, physZ = Z * vz;
+      const maxPhys = Math.max(physX, physY, physZ);
+      const model = mat4.create();
+      mat4.scale(model, model, [physX / maxPhys, physY / maxPhys, physZ / maxPhys]);
+
+      // Apply trackball rotation
+      const rotationMatrix = trackball.getRotationMatrix();
+      const rotatedModel = mat4.create();
+      mat4.multiply(rotatedModel, rotationMatrix, model);
+
+      // Apply trackball zoom and pan
+      const zoomLevel = trackball.getZoom();
+      const [panX, panY] = trackball.getPan();
+
+      // View: camera looking at origin from -Z
+      const eye = [0, 0, -2.5];
+      const view = mat4.create();
+      mat4.lookAt(view, eye, [0, 0, 0], [0, 1, 0]);
+
+      // Projection: orthographic, scaled by zoom, offset by pan
+      const aspect = W / H;
+      const halfW = 0.7 * aspect / zoomLevel;
+      const halfH = 0.7 / zoomLevel;
+      const proj = mat4.create();
+      mat4.ortho(proj,
+        -halfW - panX, halfW - panX,
+        -halfH - panY, halfH - panY,
+        0.1, 10.0);
+
+      // MVP
+      const mvp = mat4.create();
+      mat4.multiply(mvp, proj, view);
+      mat4.multiply(mvp, mvp, rotatedModel);
+
+      // Inverse MVP
+      const invMVP = mat4.create();
+      mat4.invert(invMVP, mvp);
+
+      // Camera position in texture space: inverse of (rotatedModel) * eye
+      const invModel = mat4.create();
+      mat4.invert(invModel, rotatedModel);
+      const camWorld = [0, 0, -2.5];
+      const camTex = [0, 0, 0];
+      camTex[0] = invModel[0] * camWorld[0] + invModel[4] * camWorld[1] + invModel[8]  * camWorld[2] + invModel[12] + 0.5;
+      camTex[1] = invModel[1] * camWorld[0] + invModel[5] * camWorld[1] + invModel[9]  * camWorld[2] + invModel[13] + 0.5;
+      camTex[2] = invModel[2] * camWorld[0] + invModel[6] * camWorld[1] + invModel[10] * camWorld[2] + invModel[14] + 0.5;
+
+      // Read sliders
+      const gain = parseFloat(document.getElementById('gain').value);
+      const black = parseFloat(document.getElementById('black').value);
+      const white = parseFloat(document.getElementById('white').value);
+      const dither = parseFloat(document.getElementById('dither').value);
+
+      // Render
+      gl.viewport(0, 0, W, H);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(program);
+      gl.bindVertexArray(vao);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_3D, volumeTexture);
+
+      const loc = (n) => gl.getUniformLocation(program, n);
+      gl.uniform1i(loc('u_volume'), 0);
+      gl.uniformMatrix4fv(loc('u_invMVP'), false, invMVP);
+      gl.uniform2f(loc('u_resolution'), W, H);
+      gl.uniform3f(loc('u_cameraPos'), camTex[0], camTex[1], camTex[2]);
+      gl.uniform1f(loc('u_gain'), gain);
+      gl.uniform1f(loc('u_black'), black);
+      gl.uniform1f(loc('u_white'), white);
+      gl.uniform1f(loc('u_dithering'), dither);
+      gl.uniform1f(loc('u_quality'), 1.0);
+      gl.uniform1i(loc('u_steps'), RAY_STEPS);
+      gl.uniform1i(loc('u_nChannels'), currentNChannels);
+      gl.uniform3f(loc('u_voxelSize'), currentVoxelSize[0], currentVoxelSize[1], currentVoxelSize[2]);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindVertexArray(null);
+      window._renderCount++;
+
+      // Check GL errors
+      const err = gl.getError();
+      setStatus('gl-error-status', err === gl.NO_ERROR ? '[PASS] NO_ERROR' : `[FAIL] 0x${err.toString(16)}`, err === gl.NO_ERROR);
+
+      // Update sentinel
+      setStatus('render-status', `[PASS] ${Date.now()}`, true);
+      window.mipReady = true;
+      window.lastModelMatrix = new Float32Array(rotatedModel);
+
+      // Gradient center pixel check
+      if (currentDataset === 'gradient') {
+        const px = new Uint8Array(4);
+        gl.readPixels(160, 160, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        const centerR = px[0];
+        const pass = centerR >= 29 && centerR <= 33;
+        setStatus('gradient-status', `center pixel R=${centerR} (expect ~31) ${pass ? '[PASS]' : '[FAIL]'}`, pass);
+      } else {
+        setStatus('gradient-status', `N/A (dataset: ${currentDataset})`, true);
+      }
+    }
+
+    // ── Dataset selection ──
+    let currentDataset = 'sphere';
+
+    function loadDataset(name) {
+      currentDataset = name;
+      const size = 32;
+      let voxelSize = [1.0, 1.0, 1.0];
+
+      if (urlVoxelSize) {
+        voxelSize = urlVoxelSize.split(',').map(Number);
+      }
+
+      if (name === 'sphere') {
+        uploadVolume(generateSphere(size), { Z: size, Y: size, X: size }, voxelSize, 1);
+      } else if (name === 'gradient') {
+        uploadVolume(generateGradient(size), { Z: size, Y: size, X: size }, voxelSize, 1);
+      } else if (name === 'mip_demo') {
+        const demoSize = 128;
+        uploadVolume(generateMipDemo(demoSize), { Z: demoSize, Y: demoSize, X: demoSize }, voxelSize, 1);
+      }
+
+      trackball.reset();
+      renderFrame();
+    }
+
+    // ── Controls ──
+    document.getElementById('dataset-select').addEventListener('change', (e) => {
+      loadDataset(e.target.value);
+    });
+    for (const id of ['gain', 'black', 'white', 'dither']) {
+      document.getElementById(id).addEventListener('input', renderFrame);
+    }
+
+    // ── Trackball mouse/wheel wiring ──
+    canvas.addEventListener('mousedown', (e) => {
+      if (e.button === 0) {
+        // Left-click: rotate
+        trackball.beginRotate(e.offsetX, e.offsetY);
+      } else if (e.button === 2) {
+        // Right-click: pan
+        trackball.beginPan(e.offsetX, e.offsetY);
+      }
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+      if (e.buttons & 1) {
+        trackball.rotate(e.offsetX, e.offsetY);
+        renderFrame();
+      }
+      if (e.buttons & 2) {
+        trackball.pan(e.offsetX, e.offsetY);
+        renderFrame();
+      }
+    });
+
+    canvas.addEventListener('mouseup', (e) => {
+      if (e.button === 0) {
+        trackball.endRotate();
+      } else if (e.button === 2) {
+        trackball.endPan();
+      }
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      trackball.endRotate();
+      trackball.endPan();
+    });
+
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      trackball.zoom(e.deltaY);
+      renderFrame();
+    }, { passive: false });
+
+    // ── Reset button ──
+    document.getElementById('reset-btn').addEventListener('click', () => {
+      trackball.reset();
+      renderFrame();
+    });
+
+    document.getElementById('front-btn').addEventListener('click', () => {
+      window.setView('front');
+    });
+    document.getElementById('side-btn').addEventListener('click', () => {
+      window.setView('side');
+    });
+
+    // ── Playwright hooks ──
+    window.readPixelsRGBA = function() {
+      const pixels = new Uint8Array(W * H * 4);
+      gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return Array.from(pixels);
+    };
+
+    window.setView = function(preset) {
+      if (preset === 'front') {
+        trackball.reset();
+      } else if (preset === 'side') {
+        trackball.reset();
+        // Set 90° Y rotation via quaternion
+        const q = new Float32Array([0, Math.sin(Math.PI / 4), 0, Math.cos(Math.PI / 4)]);
+        trackball.setOrientation(q);
+      }
+      renderFrame();
+    };
+
+    // ── Apply URL overrides and load ──
+    if (urlDither !== null) {
+      document.getElementById('dither').value = urlDither;
+    }
+    if (urlDataset) {
+      document.getElementById('dataset-select').value = urlDataset;
+      loadDataset(urlDataset);
+    } else {
+      loadDataset('sphere');
+    }
+  </script>
+</body>
+</html>

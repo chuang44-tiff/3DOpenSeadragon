@@ -1,0 +1,22 @@
+{
+  "name": "3d-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "for f in tests/test_*.mjs; do echo \"--- $f ---\" && node \"$f\" || exit 1; done",
+    "test:e2e": "npx playwright test"
+  },
+  "dependencies": {
+    "gl-matrix": "^3.4.0",
+    "numcodecs": "^0.3.2",
+    "openseadragon": "^4.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.58.2",
+    "vite": "^5.0.0"
+  }
+}

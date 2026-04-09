@@ -1,0 +1,17 @@
+name: 3dviewer
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12
+  - numpy
+  - dask
+  - tifffile
+  - zarr>=3.0,<4
+  - ome-zarr>=0.14,<1
+  - numcodecs
+  - click
+  - pillow                # JPG/PNG reader (Pillow; PIL import)
+  - pytest               # test runner
+  - pyvips               # Required for --format dzi (needs libvips: brew install vips / apt install libvips-dev)
+  # scipy removed: not imported by pipeline or tests

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Zarr 3D Viewer — Full Spike</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; background: #111; color: #eee; }
+    #viewer {
+      width: 100vw;
+      height: 75vh;
+      background: #000;
+    }
+    #controls {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 6px 12px;
+      background: #222;
+      border-top: 1px solid #444;
+      font-size: 13px;
+      font-family: monospace;
+      flex-wrap: wrap;
+    }
+    #controls label {
+      white-space: nowrap;
+    }
+    #controls input[type="range"] {
+      width: 180px;
+      cursor: pointer;
+    }
+    #controls .group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #status {
+      padding: 8px 12px;
+      font-size: 13px;
+      font-family: monospace;
+      background: #1a1a1a;
+      border-top: 1px solid #333;
+      height: 20vh;
+      overflow-y: auto;
+    }
+    #status .ok  { color: #6f6; }
+    #status .err { color: #f66; }
+    #status .info { color: #aaa; }
+  </style>
+</head>
+<body>
+  <div id="viewer"></div>
+  <div id="controls">
+    <div class="group">
+      <label>Z: <span id="z-value">25</span></label>
+      <input type="range" id="z-slider" min="0" max="49" value="25">
+    </div>
+    <div class="group">
+      <label>Brightness: <span id="brightness-value">0</span></label>
+      <input type="range" id="brightness" min="-128" max="128" value="0">
+    </div>
+    <div class="group">
+      <label>Contrast: <span id="contrast-value">1.0</span></label>
+      <input type="range" id="contrast" min="0.1" max="3.0" step="0.1" value="1.0">
+    </div>
+    <div class="group" id="tile-stats">
+      Tiles: <span id="tile-count">0</span> | <span id="load-state">idle</span> | <span id="render-time"></span>
+    </div>
+  </div>
+  <div id="status"></div>
+
+  <!-- OSD loaded as global (non-ESM) -->
+  <script src="../node_modules/openseadragon/build/openseadragon/openseadragon.min.js"></script>
+  <!-- Spike module -->
+  <script type="module" src="./spike.js"></script>
+</body>
+</html>
